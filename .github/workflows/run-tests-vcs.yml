@@ -1,0 +1,67 @@
+name: run-tests-vcs
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-spike:
+    uses: ./.github/workflows/build-spike.yml
+
+  generate-config:
+    runs-on: ubuntu-24.04
+    outputs:
+      target_tests: ${{ steps.test-types.outputs.target_tests }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: test-types
+        name: Prepare test types
+        run: |
+          python3 -m venv .venv && source .venv/bin/activate
+          python3 -m pip install pyyaml
+          python3 .github/scripts/parse_testlist.py rv32i multi_harts rv32imc > target_tests.list
+          echo "target_tests=$(cat target_tests.list)" >> "$GITHUB_OUTPUT"
+
+  run-tests:
+    runs-on: [self-hosted, linux, vcs]
+    needs: [build-spike, generate-config]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.generate-config.outputs.target_tests) }}
+    env:
+      RISCV_GCC: riscv64-unknown-elf-gcc
+      RISCV_OBJCOPY: riscv64-unknown-elf-objcopy
+      SPIKE_PATH: ${{ github.workspace }}/spike/bin
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python3 -m pip install -r requirements.txt
+      - name: Download Spike
+        uses: actions/download-artifact@v4
+        with:
+          name: spike
+          path: spike
+      - name: Run Tests
+        env:
+          RISCV_TARGET: ${{ matrix.target }}
+          RISCV_TEST: ${{ matrix.test }}
+        run: |
+          set -eo pipefail
+          command -v vcs "$RISCV_GCC" "$RISCV_OBJCOPY"
+          chmod +x "$SPIKE_PATH/spike"
+          mkdir -p test
+          python3 run.py --simulator vcs --target "$RISCV_TARGET" --test "$RISCV_TEST" \
+            --iss spike --iss_timeout 60 --gen_timeout 720 --start_seed 999 \
+            --iterations 1 --batch_size 1 -o out 2>&1 | tee test/generate.log
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run_tests_log_vcs_${{ matrix.target }}_${{ matrix.test }}
+          path: |
+            test/*.log
+            out/**/*.log
